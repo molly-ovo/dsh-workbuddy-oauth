@@ -415,6 +415,16 @@ interface CredentialStore {
    *   a different account without the caller having to name one.
    */
   resolve(sessionKey?: string, options?: ResolveOptions): Promise<WorkBuddyCredential>;
+  /**
+   * Record a measured credit balance for one account, or clear it with
+   * `undefined`.
+   *
+   * The store never calls the billing endpoint itself: it holds no upstream
+   * client, and a selection path that awaited a network round trip would put
+   * the billing API on the critical path of every message. The caller measures
+   * on a timer and hands the number over; selection only reads the snapshot.
+   */
+  noteCredits?(uid: string, remain: number | undefined): void;
   /** The current credential without refreshing, or `undefined` when none. */
   current(): Promise<WorkBuddyCredential | undefined>;
   /**
@@ -447,7 +457,10 @@ interface CredentialStore {
  * 1. unexpired token: choosing an expired one would spend a refresh cycle (and
  *    a rotation) on a request that another account could serve as-is;
  * 2. not currently cooled out (a recently failed account stays parked);
- * 3. ring order from `cursor`, so load spreads instead of always hitting the
+ * 3. not known to be out of credit: an account whose measured balance is zero
+ *    is skipped while another ready account has credit, because a paid model
+ *    can only answer `14018` on it. Unknown balances count as usable;
+ * 4. ring order from `cursor`, so load spreads instead of always hitting the
  *    lexicographically-first account.
  *
  * When *every* account is cooled out, the soonest-to-recover account is served
@@ -463,7 +476,7 @@ interface CredentialStore {
  *
  * @returns the chosen credential and the next cursor, or `undefined` when none.
  */
-declare function chooseRotating(credentials: readonly WorkBuddyCredential[], cursor: number, cooldownUntilMs: ReadonlyMap<string, number>, now?: number): {
+declare function chooseRotating(credentials: readonly WorkBuddyCredential[], cursor: number, cooldownUntilMs: ReadonlyMap<string, number>, now?: number, creditRemain?: ReadonlyMap<string, number>): {
   credential: WorkBuddyCredential;
   nextCursor: number;
 } | undefined;

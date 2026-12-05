@@ -74,6 +74,16 @@ export interface CredentialStore {
    *   a different account without the caller having to name one.
    */
   resolve(sessionKey?: string, options?: ResolveOptions): Promise<WorkBuddyCredential>
+  /**
+   * Record a measured credit balance for one account, or clear it with
+   * `undefined`.
+   *
+   * The store never calls the billing endpoint itself: it holds no upstream
+   * client, and a selection path that awaited a network round trip would put
+   * the billing API on the critical path of every message. The caller measures
+   * on a timer and hands the number over; selection only reads the snapshot.
+   */
+  noteCredits?(uid: string, remain: number | undefined): void
   /** The current credential without refreshing, or `undefined` when none. */
   current(): Promise<WorkBuddyCredential | undefined>
   /**
@@ -110,7 +120,10 @@ const SESSION_AFFINITY_TTL_MS = 30 * 60_000
  * 1. unexpired token: choosing an expired one would spend a refresh cycle (and
  *    a rotation) on a request that another account could serve as-is;
  * 2. not currently cooled out (a recently failed account stays parked);
- * 3. ring order from `cursor`, so load spreads instead of always hitting the
+ * 3. not known to be out of credit: an account whose measured balance is zero
+ *    is skipped while another ready account has credit, because a paid model
+ *    can only answer `14018` on it. Unknown balances count as usable;
+ * 4. ring order from `cursor`, so load spreads instead of always hitting the
  *    lexicographically-first account.
  *
  * When *every* account is cooled out, the soonest-to-recover account is served
@@ -131,15 +144,23 @@ export function chooseRotating(
   cursor: number,
   cooldownUntilMs: ReadonlyMap<string, number>,
   now: number = Date.now(),
+  creditRemain: ReadonlyMap<string, number> = new Map(),
 ): { credential: WorkBuddyCredential; nextCursor: number } | undefined {
   if (credentials.length === 0) return undefined
   const live = credentials.filter((credential) => !isExpired(credential, 0, now))
   const base = live.length > 0 ? live : credentials
   const ready = base.filter((credential) => (cooldownUntilMs.get(credential.uid) ?? 0) <= now)
   if (ready.length > 0) {
-    const index = ((cursor % ready.length) + ready.length) % ready.length
-    const credential = ready[index]
-    return { credential: credential as WorkBuddyCredential, nextCursor: (index + 1) % ready.length }
+    // Credit tier: an account known to be at zero cannot serve a paid model, so
+    // it must not take a turn in the ring while another ready account has
+    // credit. An *unknown* balance counts as usable — reading a missing number
+    // as zero would silently shrink the pool to whichever accounts happened to
+    // have been polled.
+    const funded = ready.filter((credential) => (creditRemain.get(credential.uid) ?? 1) > 0)
+    const pool = funded.length > 0 ? funded : ready
+    const index = ((cursor % pool.length) + pool.length) % pool.length
+    const credential = pool[index]
+    return { credential: credential as WorkBuddyCredential, nextCursor: (index + 1) % pool.length }
   }
   // Everything is cooled out: serve the soonest-to-recover account rather than
   // none. Recovery order, not ring order — the ring is irrelevant when no one is
@@ -203,6 +224,11 @@ export function createCredentialStore(options: CredentialStoreOptions = {}): Cre
   // install. Affinity is deliberately not persisted — its 30-minute TTL does
   // not survive a host restart anyway, since conversations do not either.
   const affinity = new Map<string, { uid: string; expiresAt: number }>()
+  // Last measured credit balance per uid. In-memory and deliberately not
+  // persisted: it is a hint for ordering, not a ledger, and a stale balance
+  // from a previous process would be worse than none — the failure path still
+  // parks an account that answers 14018.
+  const creditRemain = new Map<string, number>()
 
   /** Credentials this store may serve: its own region's, when one is set. */
   const candidates = async (): Promise<readonly WorkBuddyCredential[]> => {
@@ -240,7 +266,7 @@ export function createCredentialStore(options: CredentialStoreOptions = {}): Cre
     async current(): Promise<WorkBuddyCredential | undefined> {
       await cooldownLoaded
       const creds = await candidates()
-      const chosen = chooseRotating(creds, cursor, cooldownUntilMs, now())
+      const chosen = chooseRotating(creds, cursor, cooldownUntilMs, now(), creditRemain)
       if (chosen === undefined) return undefined
       cursor = chosen.nextCursor
       return chosen.credential
@@ -270,7 +296,7 @@ export function createCredentialStore(options: CredentialStoreOptions = {}): Cre
       // No live pin: rotate to the next ready account and pin it for this
       // conversation, so the *next* turn in the same conversation keeps it.
       if (chosen === undefined) {
-        const rotating = chooseRotating(creds, cursor, cooldownUntilMs, now())
+        const rotating = chooseRotating(creds, cursor, cooldownUntilMs, now(), creditRemain)
         if (rotating === undefined) throw new NotSignedInError()
         cursor = rotating.nextCursor
         chosen = rotating.credential
@@ -295,6 +321,11 @@ export function createCredentialStore(options: CredentialStoreOptions = {}): Cre
       }
       const refreshed = await readCredential(credentialPath(chosen.uid))
       return refreshed ?? outcome.credential
+    },
+
+    noteCredits(uid: string, remain: number | undefined): void {
+      if (remain === undefined) creditRemain.delete(uid)
+      else creditRemain.set(uid, remain)
     },
 
     noteFailure(uid: string, untilMs: number): void {

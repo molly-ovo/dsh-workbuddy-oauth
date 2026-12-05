@@ -150,6 +150,17 @@ export const AUTOMATIC_PROBING_AUTHORIZED = false
 /** How often to re-read credentials to notice a sign-in that happened while running, in ms. */
 const CREDENTIAL_POLL_MS = 15_000
 
+/**
+ * How often each account's credit balance is re-read for selection ordering.
+ *
+ * Minutes, not seconds: a balance only moves when a request is served, and the
+ * failure path already parks an account that answers `14018`. Ten minutes keeps
+ * the ordering roughly true without turning the billing API into a heartbeat —
+ * one call per account per interval, and none at all while a region is signed
+ * out.
+ */
+const CREDIT_POLL_MS = 10 * 60_000
+
 /** Configuration schema. */
 export interface Config {
   /** Desktop-app version to claim in the User-Agent; empty uses the built-in default. */
@@ -540,6 +551,50 @@ export function apply(ctx: Context, config: Config): void {
     }
   }, CREDENTIAL_POLL_MS)
   timers.push(poll)
+
+  /**
+   * Keep each account's credit balance fresh enough to order selection by it.
+   *
+   * Rotation alone cannot see a balance: an account at zero credits keeps taking
+   * a turn in the ring and answers `14018` to every paid model, so a pool where
+   * most accounts are spent spends most of its attempts on them — measured on a
+   * seven-account pool, five spent, where a turn could burn every attempt on
+   * dead accounts while two funded ones sat idle.
+   *
+   * The billing endpoint already exists for the settings card, so this reuses
+   * `fetchCredits` rather than inventing a second reader. Two deliberate limits:
+   * the interval is minutes (a balance moves only when a request is served, and
+   * the failure path still parks an account that answers 14018), and a failed
+   * read records *nothing* — "unknown" must stay distinct from "zero", because
+   * treating a transient billing error as zero credit would quietly empty the
+   * pool.
+   */
+  const creditPoll = setInterval(() => {
+    if (stopped) return
+    for (const runtime of runtimes) {
+      void (async () => {
+        let credentials
+        try {
+          credentials = await listCredentials()
+        } catch {
+          return
+        }
+        for (const credential of credentials) {
+          if (credential.region !== runtime.region) continue
+          try {
+            const credits = await runtime.client.fetchCredits(credential)
+            runtime.store.noteCredits?.(credential.uid, credits.total)
+          } catch {
+            // Unreadable balance: leave the last known value alone. Writing 0
+            // would drop the account from rotation for what may be a network
+            // blip, and the 14018 path already covers a genuinely spent one.
+          }
+        }
+      })().catch(() => {})
+    }
+  }, CREDIT_POLL_MS)
+  creditPoll.unref?.()
+  timers.push(creditPoll)
 
   /**
    * Complete a sign-in: redeem the authorization, persist the credential, and
