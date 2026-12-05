@@ -74,6 +74,17 @@ export interface CredentialStore {
    *   a different account without the caller having to name one.
    */
   resolve(sessionKey?: string, options?: ResolveOptions): Promise<WorkBuddyCredential>
+  /**
+   * When the pool next opens up, or `undefined` when at least one enabled
+   * account may serve right now (LOCAL PATCH 2026-12-03).
+   *
+   * The shim needs this to tell two shapes apart that both look like "no fresh
+   * account": every account parked on something that will not clear this minute
+   * (a spent free daily window, exhausted credit), versus one unlucky request
+   * with a healthy account waiting. Only the first may skip upstream — the
+   * second must retry, because another account is exactly the fix.
+   */
+  earliestReadyAt?(): Promise<number | undefined>
   /** The current credential without refreshing, or `undefined` when none. */
   current(): Promise<WorkBuddyCredential | undefined>
   /**
@@ -295,6 +306,21 @@ export function createCredentialStore(options: CredentialStoreOptions = {}): Cre
       }
       const refreshed = await readCredential(credentialPath(chosen.uid))
       return refreshed ?? outcome.credential
+    },
+
+    async earliestReadyAt(): Promise<number | undefined> {
+      await cooldownLoaded
+      const creds = await candidates()
+      if (creds.length === 0) return undefined
+      const nowMs = now()
+      let soonest: number | undefined
+      for (const credential of creds) {
+        const until = cooldownUntilMs.get(credential.uid) ?? 0
+        // One ready account means the pool is not parked: the caller must try it.
+        if (until <= nowMs) return undefined
+        if (soonest === undefined || until < soonest) soonest = until
+      }
+      return soonest
     },
 
     noteFailure(uid: string, untilMs: number): void {

@@ -415,6 +415,17 @@ interface CredentialStore {
    *   a different account without the caller having to name one.
    */
   resolve(sessionKey?: string, options?: ResolveOptions): Promise<WorkBuddyCredential>;
+  /**
+   * When the pool next opens up, or `undefined` when at least one enabled
+   * account may serve right now (LOCAL PATCH 2026-12-03).
+   *
+   * The shim needs this to tell two shapes apart that both look like "no fresh
+   * account": every account parked on something that will not clear this minute
+   * (a spent free daily window, exhausted credit), versus one unlucky request
+   * with a healthy account waiting. Only the first may skip upstream — the
+   * second must retry, because another account is exactly the fix.
+   */
+  earliestReadyAt?(): Promise<number | undefined>;
   /** The current credential without refreshing, or `undefined` when none. */
   current(): Promise<WorkBuddyCredential | undefined>;
   /**
@@ -733,6 +744,12 @@ type WorkBuddyChatResult = {
   status: number;
   kind: UpstreamErrorKind;
   message: string;
+  /**
+   * Epoch ms at which this account's rate window reopens, when the 429 named
+   * one (LOCAL PATCH 2026-12-03; see {@link dailyWindowResetAtMs}). Absent for
+   * limits that carry no reset instant.
+   */
+  resetAtMs?: number;
 };
 /** Provenance of one successful catalog fetch, surfaced by the status card. */
 interface WorkBuddyCatalogFetch {

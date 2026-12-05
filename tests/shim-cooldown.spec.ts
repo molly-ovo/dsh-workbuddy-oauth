@@ -54,4 +54,40 @@ describe('cooldownForKind', () => {
     expect(FAILURE_COOLDOWN_MS.soft_rate).toBe(60_000)
     expect(FAILURE_COOLDOWN_MS.server).toBe(10_000)
   })
+
+  /**
+   * A 429 that names its own reset instant (measured on www.workbuddy.ai: a
+   * spent free daily window answers with `data.resetAt` hours away) has to park
+   * the account until then, not for the generic minute — otherwise the dead
+   * account is back in rotation before the window reopens and every attempt on
+   * it is a guaranteed failure.
+   */
+  describe('a reset instant named by the upstream', () => {
+    it('replaces the generic minute', () => {
+      expect(cooldownForKind('soft_rate', 1000, 5_000_000)).toBe(5_000_000)
+    })
+
+    it('never shortens the park below the generic one', () => {
+      // A window that reopens in half a second is still a rate limit: honouring
+      // it literally would put the account back into rotation immediately.
+      expect(cooldownForKind('soft_rate', 1000, 1500)).toBe(1000 + FAILURE_COOLDOWN_MS.soft_rate)
+    })
+
+    it('ignores an instant that is already in the past', () => {
+      expect(cooldownForKind('soft_rate', 1000, 500)).toBe(1000 + FAILURE_COOLDOWN_MS.soft_rate)
+    })
+
+    it('caps a hostile or malformed instant at a day-ish', () => {
+      // A far-future number must not park every account until the process
+      // restarts; the user can always re-enable one explicitly.
+      expect(cooldownForKind('soft_rate', 0, 1e12)).toBe(26 * 60 * 60_000)
+    })
+
+    it('only applies to rate limits, not to credit or restrictions', () => {
+      // Credit exhaustion and a restriction have no window of their own; the
+      // class-specific durations stay authoritative.
+      expect(cooldownForKind('hard_credit', 1000, 5_000_000)).toBe(1000 + FAILURE_COOLDOWN_MS.hard_credit)
+      expect(cooldownForKind('account_restricted', 1000, 5_000_000)).toBe(1000 + FAILURE_COOLDOWN_MS.account_restricted)
+    })
+  })
 })

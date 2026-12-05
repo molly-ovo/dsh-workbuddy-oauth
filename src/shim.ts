@@ -66,11 +66,69 @@ export const FAILURE_COOLDOWN_MS: Readonly<
 }
 
 /**
+ * Longest park a single failure may impose, however far ahead it claims to
+ * reset (LOCAL PATCH 2026-12-03).
+ *
+ * A named window can legitimately be ~20 hours away, so a day is the scale this
+ * must allow; the cap exists only so a malformed or hostile `resetAt` cannot
+ * park every account until the process is restarted. The user can always
+ * re-enable an account explicitly.
+ */
+export const QUOTA_COOLDOWN_MAX_MS = 26 * 60 * 60_000
+
+/**
+ * Fail the turn without calling upstream when the whole pool is parked for
+ * longer than this (LOCAL PATCH 2026-12-03).
+ *
+ * Below it the park is an ordinary "too fast" (60 s): the *next* request is the
+ * one that should retry. Above it the upstream cannot answer differently for
+ * any account, so spending one request per account only re-parks the pool and
+ * hands back the same failure more slowly.
+ */
+export const POOL_PARKED_FAILFAST_MS = 5 * 60_000
+
+/**
+ * An epoch instant as a person reads it, in this host's zone, plus the wait.
+ *
+ * The upstream states its reset in the account's own UTC+8, which is not the
+ * zone the person is looking at, so the absolute instant is formatted locally
+ * and paired with a duration ("in 5h 22m") that needs no zone at all.
+ */
+export function formatResetAt(untilMs: number, now: number = Date.now()): string {
+  const totalMinutes = Math.max(0, Math.round((untilMs - now) / 60_000))
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  const wait = hours === 0 ? `${minutes}m` : `${hours}h ${String(minutes).padStart(2, '0')}m`
+  const clock = new Date(untilMs).toLocaleString('en-AU', {
+    day: '2-digit',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+  return `${clock} (in ${wait})`
+}
+
+/**
  * The cooldown a failure class warrants, or `undefined` for classes that must
  * not park an account (`session_dead` is "sign in again", `not_found`/`client`
  * are request-shape problems that would fail identically on any account).
+ *
+ * `resetAtMs` overrides the generic `soft_rate` park when the 429 named a
+ * window (LOCAL PATCH 2026-12-03). Measured on the international gateway, a
+ * spent free daily window answers 429 with a `resetAt` hours away; the generic
+ * 60 s park put that account straight back into rotation, where it could only
+ * fail again. Never shorter than the generic park (a window that resets in 10 s
+ * is still a rate limit), never longer than {@link QUOTA_COOLDOWN_MAX_MS}.
  */
-export function cooldownForKind(kind: UpstreamErrorKind, now: number = Date.now()): number | undefined {
+export function cooldownForKind(
+  kind: UpstreamErrorKind,
+  now: number = Date.now(),
+  resetAtMs?: number,
+): number | undefined {
+  if (kind === 'soft_rate' && resetAtMs !== undefined && resetAtMs > now) {
+    return Math.min(Math.max(resetAtMs, now + FAILURE_COOLDOWN_MS.soft_rate), now + QUOTA_COOLDOWN_MAX_MS)
+  }
   const ms = kind === 'hard_credit' || kind === 'soft_rate' || kind === 'server' || kind === 'account_restricted'
     ? FAILURE_COOLDOWN_MS[kind]
     : undefined
@@ -93,13 +151,15 @@ export const SESSION_DEAD_PARK_MS = 5 * 60_000
 /**
  * How many accounts one request may try.
  *
- * Three, matching the size of a typical personal pool: the account that served
- * last plus two fallbacks. Each extra attempt is a full round trip with the same
- * 78 KB body, and every account-shaped class already parks the account it
- * failed on, so a fourth attempt would be looking at a pool that has just been
- * marked unusable. Exceeding it means the problem is not the account.
+ * **5, not the upstream's 3 (LOCAL PATCH 2026-12-03).** Measured on a seven-
+ * account pool where five accounts were out of credit: a request that gives up
+ * after three attempts can spend all three on the dead accounts and report a
+ * pool-wide failure while two healthy accounts never got the body. Every
+ * account-shaped class already parks the account it failed on, so the attempts
+ * stay bounded — the loop also stops as soon as no untried account is
+ * selectable. Six or more attempts bought nothing measurable.
  */
-export const MAX_ACCOUNT_ATTEMPTS = 3
+export const MAX_ACCOUNT_ATTEMPTS = 5
 
 /**
  * How long a channel-check rejection is remembered.
@@ -405,6 +465,22 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
     const attempted: string[] = [credential.uid]
     const parked = new Set<string>()
     let sessionParked = false
+    // Fail fast when every enabled account is parked beyond a transient park
+    // (LOCAL PATCH 2026-12-03). A spent free daily window parks each account for
+    // hours, so calling upstream cannot answer differently: it would only
+    // re-park the pool and report the same failure more slowly. A pool that is
+    // merely between 60 s parks stays below the threshold and still retries, and
+    // a pool with one healthy account reports `undefined` and is tried normally.
+    const poolParkedUntil = await store.earliestReadyAt?.()
+    if (poolParkedUntil !== undefined && poolParkedUntil - Date.now() > POOL_PARKED_FAILFAST_MS) {
+      writeOpenAIError(
+        res,
+        429,
+        'soft_rate',
+        `workbuddy quota exhausted on every account; next window opens ${formatResetAt(poolParkedUntil)}`,
+      )
+      return
+    }
     let result = await client.chatStream(credential, outbound, controller.signal)
 
     /**
@@ -494,7 +570,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       // Park before looking for a replacement: the next `resolve` must not see
       // this account as selectable even if the class is one affinity would
       // otherwise hand back.
-      const until = cooldownForKind(kind)
+      const until = cooldownForKind(kind, Date.now(), result.resetAtMs)
       if (until !== undefined) {
         store.noteFailure(credential.uid, until)
         parked.add(credential.uid)
@@ -571,7 +647,7 @@ export function createWorkBuddyShim(options: WorkBuddyShimOptions): WorkBuddyShi
       // session-dead are deliberately not cooled. An account the failover loop
       // already parked is skipped: the same uid recorded twice would read as two
       // failures in the store for one upstream answer.
-      const until = cooldownForKind(result.kind)
+      const until = cooldownForKind(result.kind, Date.now(), result.resetAtMs)
       if (until !== undefined && !parked.has(credential.uid)) store.noteFailure(credential.uid, until)
 
       const detail = extractDisplayErrorMessage(result.message)

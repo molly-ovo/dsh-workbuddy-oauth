@@ -153,7 +153,18 @@ export interface WorkBuddyRefreshOutcome {
 /** Chat answer: either a live SSE response or a classified failure. */
 export type WorkBuddyChatResult =
   | { ok: true; response: Response }
-  | { ok: false; status: number; kind: UpstreamErrorKind; message: string }
+  | {
+    ok: false
+    status: number
+    kind: UpstreamErrorKind
+    message: string
+    /**
+     * Epoch ms at which this account's rate window reopens, when the 429 named
+     * one (LOCAL PATCH 2026-12-03; see {@link dailyWindowResetAtMs}). Absent for
+     * limits that carry no reset instant.
+     */
+    resetAtMs?: number
+  }
 
 const CN_CHAT_BASE = 'https://copilot.tencent.com'
 const CN_BILLING_BASE = 'https://www.codebuddy.cn'
@@ -353,6 +364,27 @@ const ACCOUNT_RESTRICTED_CODE = '11140'
 const ACCOUNT_RESTRICTED_MARKERS: readonly string[] = [
   '账号已被限制', '账号被限制', '账号已被禁用', 'account restricted',
 ]
+
+/**
+ * The instant a rate window reopens, as stated by the upstream (LOCAL PATCH
+ * 2026-12-03).
+ *
+ * A spent free daily window answers 429 with `{"data":{"resetAt":…}}` a few
+ * hours out. The generic 60 s rate park would put that account straight back
+ * into rotation, where it could only fail again — and the one fact that makes
+ * the wait avoidable was already in the response.
+ *
+ * Tolerates seconds or milliseconds: a 9–10 digit value is seconds, 11+ is
+ * milliseconds. Anything else (absent, non-numeric, zero) yields `undefined`
+ * so the caller falls back to the generic park.
+ */
+export function dailyWindowResetAtMs(body: string): number | undefined {
+  const match = /"resetAt"\s*:\s*(\d{9,13})/.exec(body)
+  if (match === null) return undefined
+  const raw = Number(match[1])
+  if (!Number.isFinite(raw) || raw <= 0) return undefined
+  return raw < 1e11 ? raw * 1_000 : raw
+}
 
 /**
  * Classify an upstream failure from its HTTP status and body excerpt.
@@ -823,11 +855,15 @@ export class WorkBuddyUpstreamClient {
     }
     if (response.ok) return { ok: true, response }
     const text = (await response.text()).slice(0, ERROR_BODY_LIMIT)
+    const kind = classifyUpstreamError(response.status, text)
     return {
       ok: false,
       status: response.status,
-      kind: classifyUpstreamError(response.status, text),
+      kind,
       message: text,
+      // Only a rate-limit answer can name a window; a credit exhaustion or a
+      // restriction has no reset instant of its own.
+      ...kind === 'soft_rate' ? { resetAtMs: dailyWindowResetAtMs(text) } : {},
     }
   }
 
